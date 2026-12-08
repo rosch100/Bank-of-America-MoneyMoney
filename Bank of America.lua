@@ -16,11 +16,16 @@ WebBanking{
 local CONSTANTS = {
   baseUrl = "https://secure.bankofamerica.com",
   bankCode = "BOA",
-  userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.5 Safari/605.1.15",
+  userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:159.0) Gecko/20100101 Firefox/159.0",
 }
 
 local connection
-local session = { cookies = "", adxToken = "", statementPageUrl = "", persistedConnection = false }
+local session = {
+  cookies = "",
+  adxToken = "",
+  statementPageUrl = "",
+  persistedConnection = false
+}
 
 local DEBUG_PREFIX = "BoA-DEBUG:"
 
@@ -289,15 +294,21 @@ end
 -- Wir verwenden nur content + mimeType (Letzteres fuer PDF-Erkennung in
 -- GetStatement); der charset-Wert (z.B. "utf-8") wird mit `_` verworfen,
 -- damit Caller ihn nicht versehentlich als HTTP-Status interpretieren.
-local function performGet(url, requestHeaders, refererUrl)
+local function performGet(url, requestHeaders, refererUrl, useExplicitCookieHeader)
   url = assertAllowedBoaUrl(url)
   if refererUrl then
     requestHeaders["Referer"] = refererUrl
   end
-  syncCookieHeader(requestHeaders)
+  if useExplicitCookieHeader ~= false then
+    syncCookieHeader(requestHeaders)
+  else
+    requestHeaders["Cookie"] = nil
+  end
   local response, _, mimeType = connection:request("GET", url, nil, nil, requestHeaders)
   refreshSessionCookies()
-  syncCookieHeader(requestHeaders)
+  if useExplicitCookieHeader ~= false then
+    syncCookieHeader(requestHeaders)
+  end
   return response, mimeType
 end
 
@@ -374,20 +385,24 @@ local function buildJsonPostHeaders(refererUrl)
   }
 end
 
-local function buildPdfGetHeaders(refererUrl)
+function buildPdfGetHeaders(refererUrl)
   return {
-    ["Accept"] = "application/pdf,application/octet-stream,*/*",
+    ["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     ["Accept-Language"] = "en-US,en;q=0.9",
     ["User-Agent"] = CONSTANTS.userAgent,
+    ["Upgrade-Insecure-Requests"] = "1",
     ["Sec-Fetch-Site"] = "same-origin",
     ["Sec-Fetch-Mode"] = "navigate",
     ["Sec-Fetch-Dest"] = "document",
+    ["Sec-Fetch-User"] = "?1",
+    ["Priority"] = "u=0, i",
     ["Referer"] = refererUrl,
     ["Cookie"] = session.cookies
   }
 end
 
-local function extractStatementPageUrl(html)
+function extractStatementPageUrl(html)
+  local firstCandidate
   for urlMatch in html:gmatch('["\']([^"\']*mycommunications/statements/statement%.go[^"\']*)["\']') do
     local url = urlMatch:gsub("&amp;", "&")
     if url:sub(1, 1) == "/" then
@@ -395,15 +410,23 @@ local function extractStatementPageUrl(html)
     elseif not url:find("^http") then
       url = CONSTANTS.baseUrl .. "/" .. url
     end
-    return url
+    firstCandidate = firstCandidate or url
+    if url:lower():find("request_locale=en-us", 1, true) then
+      return url
+    end
   end
-  return nil
+  return firstCandidate
 end
 
 local function rememberStatementPageUrl(html, adxToken)
   local statementUrl = extractStatementPageUrl(html)
   if statementUrl then
-    session.statementPageUrl = statementUrl
+    local currentUrl = session.statementPageUrl or ""
+    local currentIsEnglish = currentUrl:lower():find("request_locale=en-us", 1, true) ~= nil
+    local candidateIsEnglish = statementUrl:lower():find("request_locale=en-us", 1, true) ~= nil
+    if not currentIsEnglish or candidateIsEnglish then
+      session.statementPageUrl = statementUrl
+    end
     return
   end
 
@@ -426,11 +449,15 @@ local function buildStatementPageUrl(adxToken)
     if adxToken and not url:find("adx=") then
       url = url .. (url:find("%?") and "&" or "?") .. "adx=" .. adxToken
     end
+    if not url:find("returnSiteIndicator=", 1, true) then
+      url = url .. (url:find("%?") and "&" or "?") .. "returnSiteIndicator=GAIMW"
+    end
     return url
   end
 
   return CONSTANTS.baseUrl ..
-    "/mycommunications/statements/statement.go?request_locale=en-us&source=adc&adx=" .. adxToken
+    "/mycommunications/statements/statement.go?request_locale=en-us&source=adc&adx=" ..
+    adxToken .. "&returnSiteIndicator=GAIMW"
 end
 
 local function normalizeStatementPeriodUrl(urlMatch)
@@ -590,7 +617,18 @@ local function warmupStatementSession(adxToken, accountDetailsReferer)
     return buildStatementPageUrl(adxToken)
   end
 
+  if connection and type(connection.setCookie) == "function" then
+    local statementContextCookies = "PFSiteInd=GAIMW; returnSiteIndicator=GAIMW; AO-Processed=true"
+    for cookie in statementContextCookies:gmatch("[^;]+") do
+      connection:setCookie(cookie)
+    end
+    session.cookies = mergeCookies(session.cookies, statementContextCookies)
+    refreshSessionCookies()
+  end
   rememberStatementPageUrl(response, adxToken)
+  if statementUrl:lower():find("request_locale=en-us", 1, true) then
+    session.statementPageUrl = statementUrl
+  end
   updateAdxFromResponse(response, adxToken)
   return buildStatementPageUrl(session.adxToken or adxToken)
 end
@@ -858,6 +896,15 @@ function InitializeSession2(protocol, bankCode, step, credentials, interactive)
 
   restoreLoginConnection(accountKey)
 
+  -- TEMP-DIAG (entfernen): öffentliche IP, mit der MoneyMoney ins Internet geht (ohne Cookies)
+  if step == 1 then
+    local ipOk, ipResponse = pcall(function()
+      return connection:request("GET", "https://httpbin.org/ip", nil, nil, {})
+    end)
+    MM.printStatus("DIAG moneymoney-ip ok=" .. tostring(ipOk) .. " " ..
+      tostring(ipResponse):sub(1, 200):gsub("%s+", " "))
+  end
+
   local storedSessionValid = nil
   if step == 1 then
     storedSessionValid = verifyActiveSession()
@@ -877,10 +924,8 @@ function InitializeSession2(protocol, bankCode, step, credentials, interactive)
       boaDebugLog("Sitzungsprüfung ohne Antwort, keine Cookie-Anforderung")
       return "Bank of America ist gerade nicht erreichbar. Bitte in einigen Minuten erneut versuchen."
     end
-    boaDebugLog("Keine gültige Session, neue Cookies erforderlich")
-    return "Die gespeicherte Bank-of-America-Sitzung ist abgelaufen.\n\n"
-      .. "Cookie-Import erforderlich: Passwort = COOKIE:SMSESSION=...;SSOTOKEN=...\n\n"
-      .. directLoginUnavailableMessage()
+    boaDebugLog("Keine gültige Session, öffne Login-Fenster für neue Cookies")
+    return LoginFailed
   end
 
   boaDebugLog("InitializeSession2: MFA-Session fehlt")
@@ -908,6 +953,7 @@ function loginWithImportedCookies(cookieString)
   end
 
   session.cookies = formattedCookies
+  applyImportedCookies(formattedCookies)
 
   local testHeaders = buildRequestHeaders(nil)
   local testResponse = performGet(
@@ -923,22 +969,12 @@ function loginWithImportedCookies(cookieString)
   if isAuthenticatedAccountPage(testResponse) then
     rememberStatementPageUrl(testResponse, session.adxToken)
     updateAdxFromResponse(testResponse, session.adxToken)
-    applyImportedCookies(formattedCookies)
     return nil
   end
 
   if isBoaLoginPage(testResponse) then
-    return "SESSION EXPIRED OR INVALID - redirected to login/marketing page.\n\n" ..
-           "Your cookies have expired or are incomplete.\n\n" ..
-           "TO FIX:\n" ..
-           "1. Open browser and go to www.bankofamerica.com\n" ..
-           "2. Login with your credentials\n" ..
-           "3. After successful login, open DevTools (F12/Cmd+Opt+I)\n" ..
-           "4. Go to Application/Storage -> Cookies\n" ..
-           "5. Select 'secure.bankofamerica.com'\n" ..
-           "6. Copy ALL cookies with their values\n" ..
-           "7. Paste into MoneyMoney password field as: COOKIE:SMSESSION=...;SSOTOKEN=...\n\n" ..
-           "CRITICAL: Copy cookies immediately after login - they expire quickly!"
+    boaDebugLog("Cookie-Sitzung abgelaufen oder unvollständig, öffne Login-Fenster")
+    return LoginFailed
   end
 
   return "Cookie session could not be verified: unexpected Bank of America response."
@@ -1487,8 +1523,7 @@ function RefreshAccount(account, since)
     error("Bank of America: Keine Serverantwort beim Kontoabruf.")
   end
   if not isAuthenticatedAccountPage(firstPageResponse) then
-    -- Der Server leitet auf die Login-Seite um: die Sitzung ist abgelaufen. Keine Passwort-Meldung
-    -- (LoginFailed würde gespeicherte Cookies löschen), sondern ein klarer Hinweis auf neue Cookies.
+    -- Der Server leitet auf die Login-Seite um: die Sitzung ist abgelaufen.
     error("Bank of America: Die gespeicherte Sitzung ist abgelaufen. Bitte neue Cookies importieren: "
       .. "Passwort = COOKIE:SMSESSION=...;SSOTOKEN=... und erneut abrufen.")
   end
@@ -1624,6 +1659,17 @@ local function parseStatementsFromGatherResponse(jsonResponse, adxToken, sinceTi
   end
 end
 
+function buildGatherDocumentsPayload(year, adxToken, docCategoryId)
+  local category = docCategoryId or "0000"
+  local payload = '{"adx":"' .. adxToken .. '","year":"' .. year ..
+    '","docCategoryId":"' .. category .. '"'
+  if category == "DISPFLD001" then
+    payload = '{"year":"' .. year .. '","adx":"' .. adxToken ..
+      '","docCategoryId":"' .. category .. '","lang":"en-US"'
+  end
+  return payload .. "}"
+end
+
 function fetchStatementDocuments(adxToken, sinceTimestamp)
   local statements = {}
   local seenDocIds = {}
@@ -1642,19 +1688,20 @@ function fetchStatementDocuments(adxToken, sinceTimestamp)
   local postHeaders = buildJsonPostHeaders(statementReferer)
 
   local currentYear = os.date("%Y")
-  local bootstrapData = '{"adx":"' .. adxToken .. '","year":"' .. currentYear .. '","docCategoryId":"0000"}'
-  local bootstrapResponse = performPost(gatherUrl, bootstrapData, "application/json; charset=UTF-8", postHeaders, statementReferer)
-  if bootstrapResponse and bootstrapResponse ~= "" then
-    parseStatementsFromGatherResponse(bootstrapResponse, adxToken, sinceTimestamp, seenDocIds, statements)
-  end
-
   local years = {currentYear, tostring(tonumber(currentYear) - 1)}
   for _, year in ipairs(years) do
-    local postData = '{"year":"' .. year .. '","adx":"' .. adxToken .. '","docCategoryId":"DISPFLD001","lang":"en-US"}'
-    local stmtResponse = performPost(gatherUrl, postData, "application/json; charset=UTF-8", postHeaders, statementReferer)
+    for _, docCategoryId in ipairs({"0000", "DISPFLD001"}) do
+      local postData = buildGatherDocumentsPayload(year, adxToken, docCategoryId)
+      local stmtResponse = performPost(
+        gatherUrl,
+        postData,
+        "application/json; charset=UTF-8",
+        postHeaders,
+        statementReferer)
 
-    if stmtResponse and stmtResponse ~= "" then
-      parseStatementsFromGatherResponse(stmtResponse, adxToken, sinceTimestamp, seenDocIds, statements)
+      if stmtResponse and stmtResponse ~= "" then
+        parseStatementsFromGatherResponse(stmtResponse, adxToken, sinceTimestamp, seenDocIds, statements)
+      end
     end
   end
 
@@ -1667,14 +1714,30 @@ local function buildKnownIdentifierSet(knownIdentifiers)
     return knownSet
   end
 
+  local function addIdentifier(identifier)
+    knownSet[identifier] = true
+    local docId = identifier:match("^([^|]+)|")
+    if docId then
+      knownSet[docId] = true
+    end
+  end
+
   for key, value in pairs(knownIdentifiers) do
     if type(key) == "number" and type(value) == "string" then
-      knownSet[value] = true
+      addIdentifier(value)
     elseif type(key) == "string" then
-      knownSet[key] = true
+      addIdentifier(key)
     end
   end
   return knownSet
+end
+
+function isKnownStatementIdentifier(identifier, knownSet)
+  if knownSet[identifier] then
+    return true
+  end
+  local docId = identifier:match("^([^|]+)|")
+  return docId ~= nil and knownSet[docId] == true
 end
 
 local function parseStatementCreationDate(periodEnd)
@@ -1685,56 +1748,140 @@ local function parseStatementCreationDate(periodEnd)
   return creationDate
 end
 
+function buildStatementDownloadUrl(docId, adxToken)
+  local url = CONSTANTS.baseUrl .. "/ogateway/dsviewdocuments/omni/statements/v1/docViewDownload" ..
+    "?adx=" .. MM.urlencode(adxToken) ..
+    "&documentId=" .. MM.urlencode(docId) ..
+    "&adaDocumentFlag=N" ..
+    "&menuFlag=download" ..
+    "&request_locale=en-US"
+  return url
+end
+
+local function isPdfResponse(body, mime)
+  return body ~= nil and (body:sub(1, 4) == "%PDF" or (mime ~= nil and mime:lower():find("pdf") ~= nil))
+end
+
+-- TEMP-DIAG (entfernen): grenzt ein, welches Cookie den PDF-Abruf in MoneyMoney verhindert.
+-- Kern-Cookies = Satz, mit dem der Abruf per curl erfolgreich war.
+local DIAG_CORE_COOKIES = {
+  "SMSESSION", "SSOTOKEN", "LSESSIONID", "GSID", "CSID", "MMID", "ctd", "bmuid", "appSession",
+  "AO-Processed", "BA_0021", "BOA_0020", "BOFA_LOCALE_COOKIE", "CONTEXT", "INTL_LANG", "LANG_COOKIE",
+  "PFSiteInd", "returnSiteIndicator", "PM_AFFINITY_CSBPS", "PROFILEMAP", "HTS", "PSTS", "SID", "SPID",
+  "UKEY", "WPID", "state", "JS_AAD", "JS_ACM", "JS_AHLOGIN", "JS_AIPD", "JS_DEC", "JS_DPSPRFSETT",
+  "JS_OGW", "JS_PIPAD", "JS_TFR", "om_token", "TS0126dbc2", "TS0156185e", "TS017f5af8", "TS01a5753c",
+  "bm_sv", "bm_sz", "ak_bmsc", "_abck"
+}
+local diagBisectDone = false
+
+local function diagBisectCookies(downloadUrl, refererUrl)
+  if diagBisectDone then
+    return
+  end
+  diagBisectDone = true
+
+  local isCore = {}
+  for _, name in ipairs(DIAG_CORE_COOKIES) do
+    isCore[name] = true
+  end
+  local coreParts, extras, seen = {}, {}, {}
+  for part in (session.cookies or ""):gmatch("[^;]+") do
+    local trimmed = part:gsub("^%s+", "")
+    local name = trimmed:match("^([^=%s]+)=")
+    if name and not seen[name] then
+      seen[name] = true
+      if isCore[name] then
+        table.insert(coreParts, trimmed)
+      else
+        table.insert(extras, { name = name, part = trimmed })
+      end
+    end
+  end
+
+  local function tryCookies(parts)
+    local headers = buildPdfGetHeaders(refererUrl)
+    headers["Cookie"] = table.concat(parts, "; ")
+    local body, _, mime = connection:request("GET", assertAllowedBoaUrl(downloadUrl), nil, nil, headers)
+    return isPdfResponse(body, mime), #headers["Cookie"]
+  end
+
+  local missing = {}
+  for _, name in ipairs(DIAG_CORE_COOKIES) do
+    if not seen[name] then
+      table.insert(missing, name)
+    end
+  end
+  MM.printStatus("DIAG bisect fehlende Kern-Cookies: " .. table.concat(missing, ","))
+  local extraNames = {}
+  for _, extra in ipairs(extras) do
+    table.insert(extraNames, extra.name)
+  end
+  MM.printStatus("DIAG bisect weitere Cookies: " .. table.concat(extraNames, ","))
+  local function cookieValue(name)
+    return (session.cookies or ""):match("[; ]?" .. name .. "=([^;]*)") or "-"
+  end
+  local pstsMs = tonumber(cookieValue("PSTS"))
+  MM.printStatus("DIAG state appSession=" .. cookieValue("appSession")
+    .. " s_gpv=" .. cookieValue("s_gpv"):sub(1, 60)
+    .. " s_gpv_name=" .. cookieValue("s_gpv_name"):sub(1, 60)
+    .. " cdContextId=" .. cookieValue("cdContextId")
+    .. " alter_sek=" .. (pstsMs and tostring(os.time() - math.floor(pstsMs / 1000)) or "?"))
+
+  -- Header-Varianten mit dem vollständigen Cookie-Satz (curl sendete keinen Accept-Encoding)
+  local function tryHeaders(label, adjust)
+    local headers = buildPdfGetHeaders(refererUrl)
+    adjust(headers)
+    local body, _, mime = connection:request("GET", assertAllowedBoaUrl(downloadUrl), nil, nil, headers)
+    MM.printStatus("DIAG variante " .. label .. " pdf=" .. tostring(isPdfResponse(body, mime)))
+  end
+  tryHeaders("accept-encoding-identity", function(h) h["Accept-Encoding"] = "identity" end)
+  tryHeaders("ohne-referer", function(h) h["Referer"] = nil end)
+  tryHeaders("minimal", function(h)
+    for name in pairs(h) do
+      if name ~= "Cookie" and name ~= "User-Agent" then
+        h[name] = nil
+      end
+    end
+  end)
+  tryHeaders("accept-alle", function(h) h["Accept"] = "*/*" end)
+
+  local coreOk, coreBytes = tryCookies(coreParts)
+  MM.printStatus("DIAG bisect core bytes=" .. coreBytes .. " names=" .. #coreParts .. " pdf=" .. tostring(coreOk))
+  if not coreOk then
+    return
+  end
+  for _, extra in ipairs(extras) do
+    local withExtra = {}
+    for index, part in ipairs(coreParts) do
+      withExtra[index] = part
+    end
+    table.insert(withExtra, extra.part)
+    if not tryCookies(withExtra) then
+      MM.printStatus("DIAG bisect BREAKS: " .. extra.name .. " len=" .. #extra.part)
+    end
+  end
+  MM.printStatus("DIAG bisect done extras=" .. #extras)
+end
+
 local function downloadStatementPdf(docId, adxToken)
   adxToken = resolveAdxToken(adxToken)
   if not docId or not adxToken then
     return nil, "missing document information"
   end
 
-  local accountDetailsReferer = CONSTANTS.baseUrl .. "/myaccounts/details/card/account-details.go?filter=0&sort=0&order=0"
-  local statementReferer = warmupStatementSession(adxToken, accountDetailsReferer)
+  local statementReferer = session.statementPageUrl
+    or buildStatementPageUrl(session.adxToken or adxToken)
   adxToken = session.adxToken or adxToken
-  local postHeaders = buildJsonPostHeaders(statementReferer)
-
-  local downloadUrl = CONSTANTS.baseUrl .. "/ogateway/dsviewdocuments/omni/statements/v1/docViewDownload" ..
-    "?adx=" .. MM.urlencode(adxToken) ..
-    "&documentId=" .. MM.urlencode(docId) ..
-    "&adaDocumentFlag=N" ..
-    "&menuFlag=download" ..
-    "&request_locale=en-US"
+  local downloadUrl = buildStatementDownloadUrl(docId, adxToken)
 
   local pdfHeaders = buildPdfGetHeaders(statementReferer)
   local response, mimeType = performGet(downloadUrl, pdfHeaders, statementReferer)
 
-  if response and (response:sub(1, 4) == "%PDF" or (mimeType and mimeType:lower():find("pdf"))) then
+  if isPdfResponse(response, mimeType) then
     return response, nil
   end
 
-  local postData = '{"adx":"' .. adxToken .. '","docId":"' .. docId .. '","docCategoryId":"DISPFLD001"}'
-  response, mimeType = performPost(
-    CONSTANTS.baseUrl .. "/ogateway/dsviewdocuments/omni/statements/v1/retrieveDocument",
-    postData,
-    "application/json; charset=UTF-8",
-    postHeaders,
-    statementReferer
-  )
-
-  if response then
-    if response:sub(1, 4) == "%PDF" or (mimeType and mimeType:lower():find("pdf")) then
-      return response, nil
-    end
-    local pdfBase64 = response:match('"pdfData"%s*:%s*"([^"]+)"') or response:match('"documentData"%s*:%s*"([^"]+)"')
-    if pdfBase64 then
-      if type(MM.base64decode) ~= "function" then
-        return nil, "MM.base64decode nicht verfügbar"
-      end
-      local pdf = MM.base64decode(pdfBase64)
-      if pdf and pdf:sub(1, 4) == "%PDF" then
-        return pdf, nil
-      end
-      return nil, "PDF-Base64 konnte nicht dekodiert werden"
-    end
-  end
+  diagBisectCookies(downloadUrl, statementReferer)
 
   if response and (response:sub(1, 200):find("html") or response:sub(1, 200):find("<!DOCTYPE")) then
     return nil, "server returned HTML instead of PDF"
@@ -1759,7 +1906,7 @@ function FetchStatements(accounts, knownIdentifiers)
 
   for _, statementMeta in ipairs(availableStatements) do
     local identifier = statementMeta.id or ((statementMeta.name or "statement") .. "|" .. (statementMeta.periodEnd or ""))
-    if not knownSet[identifier] then
+    if not isKnownStatementIdentifier(identifier, knownSet) then
       local docId, adxToken = identifier:match("([^|]+)|(.+)")
       local pdf = downloadStatementPdf(docId, adxToken)
       if pdf then

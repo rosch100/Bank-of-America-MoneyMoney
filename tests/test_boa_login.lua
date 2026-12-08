@@ -152,6 +152,12 @@ end
 
 dofile("Bank of America.lua")
 
+local statementPageUrl = extractStatementPageUrl([[
+  <a href="/mycommunications/statements/statement.go?request_locale=es-US&toggle=true&source=adc">Español</a>
+  <a href="/mycommunications/statements/statement.go?request_locale=en-us&source=adc">English</a>
+]])
+assertTrue(statementPageUrl:find("request_locale=en%-us", 1, false) ~= nil, "statementPageUrl.prefersEnglish")
+
 local credSummary = boaDebugSummarizeCredentials("user123", "secret")
 assertTrue(credSummary:match("onlineId%.len=7"), "boaDebugSummarizeCredentials.onlineId")
 assertTrue(credSummary:match("passcode%.len=6"), "boaDebugSummarizeCredentials.passcode")
@@ -245,9 +251,23 @@ end
 LocalStorage = {}
 local expiredSession = InitializeSession2(
   ProtocolWebBanking, "Bank of America", 1, {"user123", "secret"}, true)
-assertTrue(
-  type(expiredSession) == "string" and expiredSession:find("Cookie-Import erforderlich", 1, true) ~= nil,
-  "InitializeSession2.expiredAsksCookies")
+assertEq(expiredSession, LoginFailed, "InitializeSession2.expiredOpensLogin")
+
+Connection = function()
+  return {
+    request = function() return "<html>Sign In</html>" end,
+    setCookie = function(self, cookie) table.insert(setCookieCalls, cookie) end,
+    getCookies = function() return "" end,
+  }
+end
+LocalStorage = {}
+local expiredImportedCookies = InitializeSession2(
+  ProtocolWebBanking,
+  "Bank of America",
+  1,
+  {"user123", "COOKIE:SMSESSION=expired"},
+  true)
+assertEq(expiredImportedCookies, LoginFailed, "cookieImport.expiredOpensLogin")
 if #authFailures > 0 then
   error("Auth error classification failed: " .. table.concat(authFailures, ", "))
 end
@@ -531,6 +551,23 @@ statementPayload = [[{"documents":[
 local nestedDocuments = fetchStatementDocuments("adx-token", nil)
 assertEq(#nestedDocuments, 2, "GetAvailableStatements.parsesAllNestedDocuments")
 
+local statementDownloadUrl = buildStatementDownloadUrl("document-id", "adx-token", "stx-token")
+assertTrue(statementDownloadUrl:find("&stx=", 1, true) == nil, "GetStatement.matchesBrowserDownloadLink")
+local pdfHeaders = buildPdfGetHeaders("https://secure.bankofamerica.com/mycommunications/statements/statement.go")
+assertEq(pdfHeaders["Upgrade-Insecure-Requests"], "1", "GetStatement.browserNavigationHeaders")
+assertEq(pdfHeaders["Sec-Fetch-User"], "?1", "GetStatement.browserUserNavigation")
+assertEq(
+  buildGatherDocumentsPayload("2026", "adx-token", "0000"),
+  '{"adx":"adx-token","year":"2026","docCategoryId":"0000"}',
+  "GetAvailableStatements.matchesHarPayload")
+assertEq(
+  buildGatherDocumentsPayload("2026", "adx-token", "DISPFLD001"),
+  '{"year":"2026","adx":"adx-token","docCategoryId":"DISPFLD001","lang":"en-US"}',
+  "GetAvailableStatements.matchesCategoryPayload")
+assertTrue(
+  isKnownStatementIdentifier("document-id|adx-token", { ["document-id"] = true }),
+  "FetchStatements.skipsKnownDocumentId")
+
 -- Multi-login: two accountKeys keep distinct connections in the map
 do
   local connA = {
@@ -618,7 +655,7 @@ currentPage = loginHtml
 local expiredResult = InitializeSession2(
   ProtocolWebBanking, "Bank of America", 1,
   {"user123", ""}, true)
-assertTrue(expiredResult ~= nil and expiredResult:find("abgelaufen", 1, true) ~= nil, "persist.expiredAsksForCookies")
+assertEq(expiredResult, LoginFailed, "persist.expiredOpensLogin")
 currentPage = authedHtml
 
 -- Gespeicherte Import-Cookies werden nicht mehr zurückgespielt: ein alter Wert darf

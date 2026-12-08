@@ -22,24 +22,29 @@ Entwicklungs-Plugins ohne gültige Signatur: MoneyMoney-**Beta**, Signaturprüfu
 
 *Konto hinzufügen* → *Andere* → **Bank of America**.
 
-Anmeldung derzeit vor allem per Cookie-Import: Im Browser einloggen, Cookies mit
+Anmeldung derzeit per Cookie-Import: Im Browser einloggen, Cookies mit
 dem MoneyMoney Helper kopieren und als Passwort einfügen (`COOKIE:…`).
 Schritt-für-Schritt: [Hub — Cookie-Import](https://github.com/rosch100/moneymoney-extensions#cookie-import-beta-extensions).
 
 ## Nutzung
 
-Nach dem Einrichten den Zugang in MoneyMoney aktualisieren. Läuft die Session ab,
-Cookies erneut kopieren und das Passwortfeld aktualisieren.
+Nach dem Einrichten den Zugang in MoneyMoney aktualisieren. Läuft die Sitzung ab
+oder ist der Cookie-Import ungültig, öffnet MoneyMoney erneut den
+Anmeldedialog. Frische Cookies kopieren und als `COOKIE:…`-Passwort eintragen.
+Kontoauszüge können über die Kontoauszugsfunktion von MoneyMoney abgerufen
+werden.
 
 ## Bekannte Einschränkungen
 
-Stand: 2. November 2026
+Stand: 5. November 2026
 
-- **Kein Passwort-Login.** Die Anmeldeseite verlangt Daten aus dem JavaScript der Seite
+- **Kein direkter Passwort-Login.** Die Anmeldeseite verlangt Daten aus dem JavaScript der Seite
   (Anti-Fraud: BioCatch, ThreatMetrix, Script-Hashes). Diese lassen sich mit reinem HTTP nicht
   nachbilden. Für einen Direct-Login fehlt außerdem die Engine-API `WebbankingBrowser` in MoneyMoney
   ([Details](https://github.com/rosch100/moneymoney-extensions/blob/main/docs/ENGINE-API-GAPS.md)).
-  Die Anmeldung läuft deshalb nur über Cookies. Der frühere Passwort-Login-Pfad wurde entfernt.
+  Die Anmeldung läuft deshalb über importierte Cookies. Bei einer abgelaufenen Sitzung
+  fordert die Extension über den normalen MoneyMoney-Anmeldedialog einen neuen
+  Cookie-Import an.
 - **Kurze Sitzungsdauer.** Die BoA-Seite beendet eine Sitzung nach etwa 10 Minuten ohne Aktivität.
   Die Warnung „Your session is about to time out“ erscheint etwa 8 Minuten nach der letzten Aktivität.
   Die 10 Minuten stammen aus der Einstellung `timeoutInterval` der gespeicherten BoA-Seite
@@ -47,10 +52,9 @@ Stand: 2. November 2026
 - **Cookies veralten schnell.** Ein Cookie-Import, der Tage alt ist, ist in aller Regel abgelaufen.
   Die Cookies deshalb kurz vor dem Abruf kopieren und ins Passwortfeld einfügen.
   Die Extension speichert Import-Cookies nicht dauerhaft.
-- **Abgelaufene Sitzung.** Meldet BoA die Sitzung als abgelaufen, bricht der Abruf mit dem Hinweis
-  ab, neue Cookies als `COOKIE:…` ins Passwortfeld einzutragen. Die Extension verwendet dafür bewusst
-  kein `LoginFailed`: Laut Kommentar im Amazon-Projekt löscht es Cookies und erzwingt eine erneute
-  Passwort-Abfrage.
+- **Abgelaufene Sitzung.** Meldet BoA die Sitzung als abgelaufen, öffnet die Extension
+  den MoneyMoney-Anmeldedialog. Dort neue Cookies als `COOKIE:…` ins Passwortfeld
+  eintragen. So können abgelaufene oder unvollständige Import-Cookies ersetzt werden.
 - **Verbindung mit Cookie-Jar bleibt gespeichert.** Das Verbindungsobjekt liegt in `LocalStorage` und
   wird beim nächsten Abruf wiederverwendet. Vermutlich braucht die Extension das, damit Cookies
   zwischen Anmeldung und Kontoabruf erhalten bleiben. Das ist nicht per Test belegt. Der Jar enthält
