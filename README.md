@@ -27,7 +27,7 @@ Entwicklungs-Plugins ohne gültige Signatur: MoneyMoney-**Beta**, Signaturprüfu
 
 Anmeldung derzeit per Cookie-Import: Im Browser einloggen, Cookies mit
 dem MoneyMoney Helper kopieren und als Passwort einfügen (`COOKIE:…`).
-Schritt-für-Schritt: [Hub — Cookie-Import](https://github.com/rosch100/moneymoney-extensions#cookie-import-beta-extensions).
+Schritt-für-Schritt: [Hub — Cookie-Import](https://github.com/rosch100/moneymoney-extensions#cookie-import).
 
 ## Nutzung
 
