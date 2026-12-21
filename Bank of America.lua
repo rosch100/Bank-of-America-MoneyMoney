@@ -1,13 +1,13 @@
 --
 -- Plugin Homepage: https://github.com/rosch100/Bank-of-America-MoneyMoney
--- Bank of America — MoneyMoney Web Banking Extension (Beta 0.91, Cookie-Import)
+-- Bank of America — MoneyMoney Web Banking Extension (Beta 0.94, Cookie-Import)
 -- https://www.bankofamerica.com
 -- Dokumentation: README.md (Hub: https://github.com/rosch100/moneymoney-extensions)
 -- API: https://moneymoney.app/api/webbanking/
 --
 
 WebBanking{
-  version     = 0.93,
+  version     = 0.94,
   url         = "https://secure.bankofamerica.com",
   services    = {"Bank of America"},
   description = "Bank of America — Beta (Cookie-Import)"
@@ -518,6 +518,37 @@ local function extractGotoSelectTransTop(html)
   return html:sub(selectStart, selectEnd + 9)
 end
 
+local function nextGotoSelectOption(section, pos)
+  local optStart, optEnd = section:lower():find("<option", pos)
+  if not optStart then
+    return nil, pos
+  end
+  local optClose = section:lower():find("</option>", optEnd + 1)
+  if not optClose then
+    return nil, pos
+  end
+  return section:sub(optStart, optClose + 9), optClose + 9
+end
+
+local function parseActivityPeriodOption(optionHtml)
+  local urlMatch = optionHtml:match('value="([^"]*target=stmtFromDateList[^"]*)"')
+  local label = optionHtml:match(">([^<]+)</option>")
+  if not urlMatch then
+    return nil
+  end
+  if not label then
+    return nil
+  end
+  if not isActivityTransactionUrl(urlMatch) then
+    return nil
+  end
+  return {
+    label = label:gsub("^%s*", ""):gsub("%s*$", ""),
+    url = normalizeStatementPeriodUrl(urlMatch),
+    selected = optionHtml:lower():find("selected", 1, true) ~= nil
+  }
+end
+
 local function extractActivityPeriodOptions(html)
   local options = {}
   local section = extractGotoSelectTransTop(html)
@@ -527,24 +558,14 @@ local function extractActivityPeriodOptions(html)
 
   local pos = 1
   while true do
-    local optStart, optEnd = section:lower():find("<option", pos)
-    if not optStart then
+    local optionHtml
+    optionHtml, pos = nextGotoSelectOption(section, pos)
+    if not optionHtml then
       break
     end
-    local optClose = section:lower():find("</option>", optEnd + 1)
-    if not optClose then
-      break
-    end
-    local optionHtml = section:sub(optStart, optClose + 9)
-    pos = optClose + 9
-
-    local urlMatch = optionHtml:match('value="([^"]*target=stmtFromDateList[^"]*)"')
-    local label = optionHtml:match(">([^<]+)</option>")
-    if urlMatch and label and isActivityTransactionUrl(urlMatch) then
-      table.insert(options, {
-        label = label:gsub("^%s*", ""):gsub("%s*$", ""),
-        url = normalizeStatementPeriodUrl(urlMatch)
-      })
+    local option = parseActivityPeriodOption(optionHtml)
+    if option then
+      table.insert(options, option)
     end
   end
 
@@ -580,23 +601,6 @@ local function updateAdxFromResponse(response, adxToken)
     return responseAdx
   end
   return adxToken
-end
-
-local function asActivityDateListUrl(url)
-  if not url then
-    return nil
-  end
-  return url:gsub("target=stmtFromPreviousLink", "target=stmtFromDateList")
-           :gsub("target=stmtFromNextLink", "target=stmtFromDateList")
-end
-
-local function extractPreviousPeriodUrl(html)
-  for urlMatch in html:gmatch('["\']([^"\']*target=stmtFromPreviousLink[^"\']*)["\']') do
-    if isActivityTransactionUrl(urlMatch) then
-      return asActivityDateListUrl(normalizeStatementPeriodUrl(urlMatch))
-    end
-  end
-  return nil
 end
 
 local function warmupActivitySession(requestHeaders, refererUrl)
@@ -655,47 +659,119 @@ local function shouldStopForSince(pageTransactions, sinceTimestamp)
   return true
 end
 
--- Load Activity periods via Go to: dropdown (stmtFromDateList).
-local function loadActivityTransactionsChain(startHtml, adxToken, sinceTimestamp, seenTransactions, allTransactions, requestHeaders, refererUrl, maxPages)
-  local currentHtml = startHtml
-  local periodLabels = collectActivityPeriodLabels(startHtml)
-  local pagesLoaded = 0
+local function selectedActivityPeriodLabel(html)
+  for _, option in ipairs(extractActivityPeriodOptions(html)) do
+    if option.selected then
+      return option.label
+    end
+  end
+  return nil
+end
 
-  if #periodLabels == 0 then
-    mergeTransactions(allTransactions, seenTransactions, parseTransactionsFromPage(startHtml, sinceTimestamp, requestHeaders, refererUrl))
-    return 1
+local function raiseMissingAccountResponse()
+  error("Bank of America: Keine Serverantwort beim Kontoabruf.")
+end
+
+local function raiseExpiredAccountSession()
+  error("Bank of America: Die gespeicherte Sitzung ist abgelaufen. Bitte neue Cookies importieren: "
+    .. "Passwort = COOKIE:SMSESSION=...;SSOTOKEN=... und erneut abrufen.")
+end
+
+local function fetchAuthenticatedActivityPage(periodUrl, requestHeaders, refererUrl)
+  local lastResponse = nil
+  for _ = 1, 2 do
+    lastResponse = performGet(periodUrl, requestHeaders, refererUrl)
+    if lastResponse and isAuthenticatedAccountPage(lastResponse) then
+      return lastResponse
+    end
+  end
+  if not lastResponse then
+    raiseMissingAccountResponse()
+  end
+  raiseExpiredAccountSession()
+end
+
+local function resolveActivityPeriodUrl(currentHtml, startHtml, periodLabel, adxToken)
+  local periodUrl = findActivityPeriodUrl(currentHtml, periodLabel)
+  if not periodUrl then
+    periodUrl = findActivityPeriodUrl(startHtml, periodLabel)
+  end
+  if not periodUrl then
+    error("Bank of America: Abrechnungsperiode konnte nicht geladen werden.")
+  end
+  return ensureAdxInUrl(periodUrl, adxToken)
+end
+
+local function loadClosedActivityPeriod(currentHtml, startHtml, periodLabel, selectedPeriodLabel, adxToken, sinceTimestamp, seenTransactions, allTransactions, requestHeaders, refererUrl)
+  if periodLabel == selectedPeriodLabel then
+    return currentHtml, refererUrl, adxToken, nil, false
   end
 
+  local periodUrl = resolveActivityPeriodUrl(currentHtml, startHtml, periodLabel, adxToken)
+  local response = fetchAuthenticatedActivityPage(periodUrl, requestHeaders, refererUrl)
+  adxToken = updateAdxFromResponse(response, adxToken)
+  local pageTransactions = parseTransactionsFromPage(response, sinceTimestamp, requestHeaders, periodUrl)
+  mergeTransactions(allTransactions, seenTransactions, pageTransactions)
+  return response, periodUrl, adxToken, pageTransactions, true
+end
+
+local function loadClosedActivityPeriods(startHtml, periodLabels, selectedPeriodLabel, adxToken, sinceTimestamp, seenTransactions, allTransactions, requestHeaders, refererUrl, maxPages, pagesLoaded)
+  local currentHtml = startHtml
   for _, periodLabel in ipairs(periodLabels) do
     if pagesLoaded >= maxPages then
       break
     end
-
-    local periodUrl = findActivityPeriodUrl(currentHtml, periodLabel)
-    if not periodUrl then
-      periodUrl = extractPreviousPeriodUrl(currentHtml)
-    end
-
-    if periodUrl then
-      periodUrl = ensureAdxInUrl(periodUrl, adxToken)
-      local response = performGet(periodUrl, requestHeaders, refererUrl)
-      if response then
-        currentHtml = response
-        refererUrl = periodUrl
-        adxToken = updateAdxFromResponse(response, adxToken)
+    local pageTransactions
+    local loaded = false
+    currentHtml, refererUrl, adxToken, pageTransactions, loaded = loadClosedActivityPeriod(
+      currentHtml,
+      startHtml,
+      periodLabel,
+      selectedPeriodLabel,
+      adxToken,
+      sinceTimestamp,
+      seenTransactions,
+      allTransactions,
+      requestHeaders,
+      refererUrl)
+    if loaded then
+      pagesLoaded = pagesLoaded + 1
+      if shouldStopForSince(pageTransactions, sinceTimestamp) then
+        break
       end
     end
+  end
+  return pagesLoaded
+end
 
-    local pageTransactions = parseTransactionsFromPage(currentHtml, sinceTimestamp, requestHeaders, refererUrl)
-    mergeTransactions(allTransactions, seenTransactions, pageTransactions)
-    pagesLoaded = pagesLoaded + 1
+-- Load Activity periods via Go to: dropdown (stmtFromDateList).
+local function loadActivityTransactionsChain(startHtml, adxToken, sinceTimestamp, seenTransactions, allTransactions, requestHeaders, refererUrl, maxPages)
+  local periodLabels = collectActivityPeriodLabels(startHtml)
+  local selectedPeriodLabel = selectedActivityPeriodLabel(startHtml)
+  local startTransactions = parseTransactionsFromPage(startHtml, sinceTimestamp, requestHeaders, refererUrl)
+  mergeTransactions(allTransactions, seenTransactions, startTransactions)
+  local pagesLoaded = 1
 
-    if shouldStopForSince(pageTransactions, sinceTimestamp) then
-      break
-    end
+  if #periodLabels == 0 then
+    return pagesLoaded
   end
 
-  return pagesLoaded
+  if shouldStopForSince(startTransactions, sinceTimestamp) then
+    return pagesLoaded
+  end
+
+  return loadClosedActivityPeriods(
+    startHtml,
+    periodLabels,
+    selectedPeriodLabel,
+    adxToken,
+    sinceTimestamp,
+    seenTransactions,
+    allTransactions,
+    requestHeaders,
+    refererUrl,
+    maxPages,
+    pagesLoaded)
 end
 
 local function ensureConnection()
@@ -1520,12 +1596,11 @@ function RefreshAccount(account, since)
   )
 
   if not firstPageResponse then
-    error("Bank of America: Keine Serverantwort beim Kontoabruf.")
+    raiseMissingAccountResponse()
   end
   if not isAuthenticatedAccountPage(firstPageResponse) then
     -- Der Server leitet auf die Login-Seite um: die Sitzung ist abgelaufen.
-    error("Bank of America: Die gespeicherte Sitzung ist abgelaufen. Bitte neue Cookies importieren: "
-      .. "Passwort = COOKIE:SMSESSION=...;SSOTOKEN=... und erneut abrufen.")
+    raiseExpiredAccountSession()
   end
 
   rememberStatementPageUrl(firstPageResponse, session.adxToken)
