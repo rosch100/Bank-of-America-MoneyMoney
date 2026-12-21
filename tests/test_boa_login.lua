@@ -685,4 +685,211 @@ do
   LocalStorage = {}
 end
 
+-- Current leer nach Statement-Close; jeder erste Perioden-GET liefert Login wie im Live-Log.
+-- December/November müssen trotzdem geladen werden.
+local activityAdx = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+local currentStx = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+local decemberStx = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+local novemberStx = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+
+local function activityPeriodUrl(stx)
+  return "/myaccounts/details/card/account-details.go?&amp;adx=" .. activityAdx
+    .. "&amp;stx=" .. stx .. "&amp;target=stmtFromDateList"
+end
+
+local function activityDropdownHtml()
+  return '<select id="goto_select_trans_top">'
+    .. '<option value="' .. activityPeriodUrl(currentStx) .. '" selected="selected">Current transactions</option>'
+    .. '<option value="' .. activityPeriodUrl(decemberStx) .. '">December 19, 2026</option>'
+    .. '<option value="' .. activityPeriodUrl(novemberStx) .. '">November 19, 2026</option>'
+    .. "</select>"
+end
+
+local currentPeriodHtml = "<html><body>Account Overview Ending in 1282 "
+  .. 'Statement Balance:<span class="TL_NPI_L1">$9.99</span> '
+  .. 'adx="' .. activityAdx .. '" '
+  .. activityDropdownHtml()
+  .. '<div class="no-trans-to-display">There are no transactions to display for the date period you selected.</div>'
+  .. "</body></html>"
+
+local loginPeriodHtml = '<!doctype html><html><head><title>Bank of America - Banking, Credit Cards, Loans and Merrill Investing</title></head><body>Sign In</body></html>'
+
+local decemberPeriodHtml = "<html><body>Account Overview Ending in 1282 "
+  .. activityDropdownHtml()
+  .. '<tbody class="trans-tbody-wrap">'
+  .. '<tr class="trans-first-row odd"><td class="trans-date-cell">12/16/2026</td>'
+  .. '<td class="trans-desc-cell"><span>ONLINE/MOBILE RECURRING</span></td>'
+  .. '<td class="trans-amount-cell">-$9.99</td>'
+  .. '<td><div class="icon-type-payment" rel="OP"></div></td></tr>'
+  .. '<tr><td class="trans-date-cell">11/23/2026</td>'
+  .. '<td class="trans-desc-cell"><span>PARAMOUNT TEST</span></td>'
+  .. '<td class="trans-amount-cell">$9.99</td>'
+  .. '<td><div class="icon-type-purchase" rel="P"></div></td></tr>'
+  .. "</tbody></body></html>"
+
+local novemberPeriodHtml = "<html><body>Account Overview Ending in 1282 "
+  .. activityDropdownHtml()
+  .. '<tbody class="trans-tbody-wrap">'
+  .. '<tr class="trans-first-row odd"><td class="trans-date-cell">11/16/2026</td>'
+  .. '<td class="trans-desc-cell"><span>ONLINE/MOBILE RECURRING</span></td>'
+  .. '<td class="trans-amount-cell">-$9.99</td>'
+  .. '<td><div class="icon-type-payment" rel="OP"></div></td></tr>'
+  .. '<tr><td class="trans-date-cell">10/23/2026</td>'
+  .. '<td class="trans-desc-cell"><span>PARAMOUNT TEST</span></td>'
+  .. '<td class="trans-amount-cell">$9.99</td>'
+  .. '<td><div class="icon-type-purchase" rel="P"></div></td></tr>'
+  .. "</tbody></body></html>"
+
+local closedPeriodHits = {}
+Connection = function()
+  return {
+    request = function(_, _, url)
+      if url:find("topNav.go", 1, true) then
+        return loginPeriodHtml
+      end
+      if url:find("stmtFromDateList", 1, true) then
+        closedPeriodHits[url] = (closedPeriodHits[url] or 0) + 1
+        if url:find(currentStx, 1, true) then
+          return loginPeriodHtml
+        end
+        if closedPeriodHits[url] == 1 then
+          return loginPeriodHtml
+        end
+        if url:find(decemberStx, 1, true) then
+          return decemberPeriodHtml
+        end
+        if url:find(novemberStx, 1, true) then
+          return novemberPeriodHtml
+        end
+        return loginPeriodHtml
+      end
+      if url:find("account-details.go", 1, true) then
+        return currentPeriodHtml
+      end
+      return currentPeriodHtml
+    end,
+    setCookie = function(self, cookie)
+      table.insert(setCookieCalls, cookie)
+    end,
+    getCookies = function()
+      return "SMSESSION=value"
+    end,
+  }
+end
+InitializeSession2(
+  ProtocolWebBanking,
+  "Bank of America",
+  1,
+  {"closed-period-login", "COOKIE:SMSESSION=value"},
+  true)
+local closedPeriodResult = RefreshAccount(
+  {accountNumber = "1282", type = AccountTypeCreditCard},
+  os.time({year = 2026, month = 10, day = 18}))
+assertTrue(type(closedPeriodResult) == "table", "RefreshAccount.closedPeriodsTable")
+assertEq(#closedPeriodResult.transactions, 4, "RefreshAccount.closedPeriodTransactions")
+local closedPeriodDates = {}
+for _, trans in ipairs(closedPeriodResult.transactions) do
+  closedPeriodDates[os.date("%Y-%m-%d", trans.bookingDate)] = true
+end
+assertTrue(closedPeriodDates["2026-12-16"] == true, "RefreshAccount.closedPeriodDecPayment")
+assertTrue(closedPeriodDates["2026-11-23"] == true, "RefreshAccount.closedPeriodNovPurchase")
+assertTrue(closedPeriodDates["2026-11-16"] == true, "RefreshAccount.closedPeriodNovPayment")
+assertTrue(closedPeriodDates["2026-10-23"] == true, "RefreshAccount.closedPeriodOctPurchase")
+
+Connection = function()
+  return {
+    request = function(_, _, url)
+      if url:find("topNav.go", 1, true) then
+        return loginPeriodHtml
+      end
+      if url:find("stmtFromDateList", 1, true) then
+        return loginPeriodHtml
+      end
+      return currentPeriodHtml
+    end,
+    setCookie = function(self, cookie)
+      table.insert(setCookieCalls, cookie)
+    end,
+    getCookies = function()
+      return "SMSESSION=value"
+    end,
+  }
+end
+InitializeSession2(
+  ProtocolWebBanking,
+  "Bank of America",
+  1,
+  {"closed-period-login-all", "COOKIE:SMSESSION=value"},
+  true)
+local closedPeriodLoginOk, closedPeriodLoginError = pcall(
+  RefreshAccount,
+  {accountNumber = "1282", type = AccountTypeCreditCard},
+  os.time({year = 2026, month = 10, day = 18}))
+assertEq(closedPeriodLoginOk, false, "RefreshAccount.closedPeriodLoginRejected")
+assertTrue(
+  type(closedPeriodLoginError) == "string"
+    and closedPeriodLoginError:find("abgelaufen", 1, true) ~= nil,
+  "RefreshAccount.closedPeriodLoginMessage")
+
+local noDropdownHtml = "<html><body>Account Overview Ending in 1282 "
+  .. 'Statement Balance:<span class="TL_NPI_L1">$9.99</span> '
+  .. '<div class="no-trans-to-display">There are no transactions to display for the date period you selected.</div>'
+  .. "</body></html>"
+Connection = function()
+  return {
+    request = function()
+      return noDropdownHtml
+    end,
+    setCookie = function(self, cookie)
+      table.insert(setCookieCalls, cookie)
+    end,
+    getCookies = function()
+      return "SMSESSION=value"
+    end,
+  }
+end
+InitializeSession2(
+  ProtocolWebBanking,
+  "Bank of America",
+  1,
+  {"closed-period-no-dropdown", "COOKIE:SMSESSION=value"},
+  true)
+local noDropdownResult = RefreshAccount(
+  {accountNumber = "1282", type = AccountTypeCreditCard},
+  os.time({year = 2026, month = 10, day = 18}))
+assertTrue(type(noDropdownResult) == "table", "RefreshAccount.noDropdownTable")
+assertEq(#noDropdownResult.transactions, 0, "RefreshAccount.noDropdownTransactions")
+
+Connection = function()
+  return {
+    request = function(_, _, url)
+      if url:find("stmtFromDateList", 1, true) then
+        return nil
+      end
+      return currentPeriodHtml
+    end,
+    setCookie = function(self, cookie)
+      table.insert(setCookieCalls, cookie)
+    end,
+    getCookies = function()
+      return "SMSESSION=value"
+    end,
+  }
+end
+InitializeSession2(
+  ProtocolWebBanking,
+  "Bank of America",
+  1,
+  {"closed-period-nil", "COOKIE:SMSESSION=value"},
+  true)
+local closedPeriodNilOk, closedPeriodNilError = pcall(
+  RefreshAccount,
+  {accountNumber = "1282", type = AccountTypeCreditCard},
+  os.time({year = 2026, month = 10, day = 18}))
+assertEq(closedPeriodNilOk, false, "RefreshAccount.closedPeriodNoResponse")
+assertTrue(
+  type(closedPeriodNilError) == "string"
+    and closedPeriodNilError:find("Serverantwort", 1, true) ~= nil,
+  "RefreshAccount.closedPeriodNoResponseMessage")
+
 print("All BoA login helper tests passed.")
