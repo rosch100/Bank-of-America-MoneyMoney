@@ -8,7 +8,10 @@ Gemeinsame Infos: https://github.com/rosch100/moneymoney-extensions
 
 ## Installation
 
-Datei (inkl. MoneyMoney Signatur, wie auf moneymoney-app.com):
+Website-Download (signiert, Version **0.93**):
+[moneymoney.app/extensions](https://moneymoney.app/extensions/)
+
+Aus diesem Repository (unsigniert, Version **0.94**, Signatur ausstehend):
 [Bank of America.lua](https://raw.githubusercontent.com/rosch100/Bank-of-America-MoneyMoney/main/Bank%20of%20America.lua)
 
 Nutzt `MM.base64` / `MM.base64decode`. Datei nach
